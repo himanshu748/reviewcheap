@@ -127,6 +127,91 @@ def test_tools_call_unknown_tool_returns_error_text():
     assert "unknown tool" in content["text"]
 
 
+# --- invalid params (-32602) ------------------------------------------------
+
+
+def test_params_array_returns_invalid_params():
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 7, "method": "initialize",
+                                  "params": []})
+    assert r.status_code == 200  # never a 500
+    body = r.json()
+    assert body["id"] == 7
+    assert body["error"]["code"] == -32602
+    assert "object" in body["error"]["message"]
+
+
+def test_params_string_returns_invalid_params():
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 7, "method": "initialize",
+                                  "params": "oops"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == 7
+    assert body["error"]["code"] == -32602
+    assert "object" in body["error"]["message"]
+
+
+@pytest.mark.parametrize("params", [[], "oops"])
+@pytest.mark.parametrize("method", ["initialize", "ping", "tools/list", "tools/call"])
+def test_non_object_params_rejected_for_every_method(method, params):
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": method,
+                                  "params": params})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == 3
+    assert body["error"]["code"] == -32602
+
+
+def test_tools_call_string_arguments_returns_invalid_params():
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                  "params": {"name": "review_pr",
+                                             "arguments": "bad"}})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == 4
+    assert body["error"]["code"] == -32602
+    assert "arguments" in body["error"]["message"]
+
+
+def test_tools_call_missing_name_returns_invalid_params():
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                                  "params": {"arguments": {}}})
+    assert r.status_code == 200
+    assert r.json()["error"]["code"] == -32602
+
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                                  "params": {"name": 123, "arguments": {}}})
+    assert r.status_code == 200
+    assert r.json()["error"]["code"] == -32602
+
+
+def test_tools_call_missing_pr_url_returns_invalid_params_without_dispatch(monkeypatch):
+    """Missing pr_url is rejected with -32602 before any GitHub or LLM work."""
+    calls = {"fetch": 0, "review": 0}
+
+    async def fake_fetch(pr_url, token):
+        calls["fetch"] += 1
+        raise AssertionError("fetch_pr_data must not be called for invalid arguments")
+
+    async def fake_review(pr_data, model=None):
+        calls["review"] += 1
+        raise AssertionError("review_pr must not be called for invalid arguments")
+
+    monkeypatch.setattr(mcp_server, "fetch_pr_data", fake_fetch)
+    monkeypatch.setattr(mcp_server, "review_pr", fake_review)
+
+    r = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+              "params": {"name": "review_pr", "arguments": {}}},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == 9
+    assert body["error"]["code"] == -32602
+    assert "pr_url" in body["error"]["message"]
+    assert calls == {"fetch": 0, "review": 0}
+
+
 # --- errors -----------------------------------------------------------------
 
 
@@ -148,6 +233,42 @@ def test_unknown_method_returns_method_not_found():
 def test_notification_returns_202():
     r = client.post("/mcp", json={"jsonrpc": "2.0", "method": "ping"})
     assert r.status_code == 202
+
+
+def test_notification_with_malformed_params_still_returns_202():
+    r = client.post("/mcp", json={"jsonrpc": "2.0",
+                                  "method": "notifications/initialized",
+                                  "params": []})
+    assert r.status_code == 202
+    assert r.text == ""
+
+
+def test_missing_or_non_string_method_returns_invalid_request():
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 5})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["error"]["code"] == -32600
+    assert body["id"] == 5
+
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 6, "method": 123})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["error"]["code"] == -32600
+    assert body["id"] == 6
+
+
+def test_null_params_and_null_arguments_remain_valid():
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                  "params": None})
+    assert r.status_code == 200
+    assert r.json()["result"]["serverInfo"]["name"] == "reviewcheap"
+
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": "list_models",
+                                             "arguments": None}})
+    assert r.status_code == 200
+    data = _result_text(r)
+    assert data["models"] == ALLOWED_MODELS
 
 
 def test_malformed_json_body_returns_400():

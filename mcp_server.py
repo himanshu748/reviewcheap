@@ -5,6 +5,9 @@ a compliant free endpoint simply returns the result of each call.
 Protocol: JSON-RPC 2.0 over POST /mcp. Supports initialize, ping, tools/list,
 tools/call. Notifications get an empty 202. No sessions, no SSE, every call is
 self-contained, which suits serverless hosts and the A2MCP per-call model.
+Malformed requests get standard JSON-RPC errors (-32600 invalid request,
+-32601 method not found, -32602 invalid params) with request ids preserved,
+never an HTTP 500.
 """
 import json
 import os
@@ -51,6 +54,10 @@ TOOLS = [
 ]
 
 
+class InvalidToolParams(ValueError):
+    """A tools/call request failed argument validation (JSON-RPC -32602)."""
+
+
 def _result(id_, result):
     return {"jsonrpc": "2.0", "id": id_, "result": result}
 
@@ -70,8 +77,13 @@ async def _call_tool(name, args):
                       "default": os.getenv("OPENAI_MODEL", DEFAULT_MODEL)})
 
     if name == "review_pr":
+        pr_url = args.get("pr_url")
+        if not isinstance(pr_url, str) or not pr_url.strip():
+            raise InvalidToolParams(
+                "missing required argument 'pr_url' (GitHub PR URL, e.g. "
+                "https://github.com/owner/repo/pull/123)")
         started = time.monotonic()
-        pr_data = await fetch_pr_data(args["pr_url"], None)
+        pr_data = await fetch_pr_data(pr_url, None)
         review = await review_pr(pr_data, model=args.get("model"))
         if "error" in review:
             return _text({"error": review["error"]}, is_error=True)
@@ -100,10 +112,17 @@ async def handle(payload):
         return _error(None, -32600, "invalid JSON-RPC 2.0 request")
 
     method, id_ = payload.get("method"), payload.get("id")
+    if not isinstance(method, str) or not method:
+        return _error(id_, -32600, "invalid request: method must be a non-empty string")
     if id_ is None:  # notification (e.g. notifications/initialized), no response
         return None
 
-    params = payload.get("params") or {}
+    params = payload.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return _error(id_, -32602, "invalid params: params must be an object")
+
     if method == "initialize":
         requested = params.get("protocolVersion", "2025-06-18")
         version = requested if requested in PROTOCOL_VERSIONS else "2025-06-18"
@@ -115,9 +134,18 @@ async def handle(payload):
     if method == "tools/list":
         return _result(id_, {"tools": TOOLS})
     if method == "tools/call":
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            return _error(id_, -32602, "invalid params: name must be a non-empty string")
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        elif not isinstance(args, dict):
+            return _error(id_, -32602, "invalid params: arguments must be an object")
         try:
-            return _result(id_, await _call_tool(params.get("name"),
-                                                 params.get("arguments") or {}))
+            return _result(id_, await _call_tool(name, args))
+        except InvalidToolParams as e:
+            return _error(id_, -32602, str(e))
         except (ValueError, KeyError) as e:
             return _result(id_, _text({"error": str(e)}, is_error=True))
         except httpx.HTTPError as e:
