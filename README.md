@@ -114,6 +114,26 @@ Response shape:
 ### `GET /healthz`
 Liveness + whether an OpenAI API key is configured.
 
+## MCP endpoint
+
+`POST /mcp` exposes ReviewCheap as an MCP server over the Streamable HTTP transport (stateless JSON mode): `initialize`, `ping`, `tools/list`, and `tools/call` (`review_pr`, `list_models`) as JSON-RPC 2.0 messages. Notifications get an empty 202; there are no sessions or SSE.
+
+### Error handling
+
+Malformed requests are rejected with controlled JSON-RPC errors (HTTP 200, never a 500) before any GitHub or LLM work runs:
+
+| Malformed input | JSON-RPC error | `id` |
+|---|---|---|
+| Non-dict payload or `jsonrpc != "2.0"` | `-32600` invalid request | `null` |
+| Missing / non-string `method` | `-32600` invalid request | preserved |
+| `params` not an object (e.g. `[]`, `"oops"`) | `-32602` invalid params | preserved |
+| `tools/call` with missing / non-string `name` | `-32602` invalid params | preserved |
+| `tools/call` with non-object `arguments` (e.g. `"bad"`) | `-32602` invalid params | preserved |
+| `review_pr` without a `pr_url` string | `-32602` invalid params | preserved |
+| Valid shape but unknown method | `-32601` method not found | preserved |
+
+Notifications (no `id`) stay response-free (202) even when malformed. Tool-execution failures — unknown tool name, GitHub API errors, upstream review errors — remain MCP `isError` results rather than protocol errors.
+
 ## How the score is computed
 
 1. The LLM scores each dimension 0–100 from the diff (guided by CONTRIBUTING.md and the objective signals) and reports issues on the unified severity scale.
